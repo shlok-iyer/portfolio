@@ -17,12 +17,12 @@
  * concurrent visitors. Prices below are USD per million tokens.
  */
 
-export type Tier = "free" | "cheap" | "anchor";
+export type Tier = "free" | "cheap" | "anchor" | "mock";
 
 export type ModelSpec = {
   /** Registry id — also the circuit-breaker key. Stable across slug changes. */
   id: string;
-  provider: "openrouter" | "gemini";
+  provider: "openrouter" | "gemini" | "mock";
   /** Wire name sent to the provider. */
   model: string;
   tier: Tier;
@@ -31,6 +31,29 @@ export type ModelSpec = {
 };
 
 export const MODELS: ModelSpec[] = [
+  /* ── anchor, first on the unfunded free tier ────────────────────────
+     ORDER DEPENDS ON WHETHER OPENROUTER IS FUNDED, and right now it is not.
+
+     Unfunded, OpenRouter's free pool is 50 requests/DAY account-wide across
+     every :free model — roughly one busy afternoon. Gemini's free tier is
+     ~20 requests/minute with a much larger daily allowance, so it is the
+     bigger pool and belongs first; the OpenRouter free models sit behind it
+     as overflow for Gemini's per-minute ceiling, which roughly doubles the
+     burst the site can absorb.
+
+     ONCE $10 OF OPENROUTER CREDIT IS ADDED, move this entry back to the
+     bottom: the daily cap becomes 1,000 and the cheap paid tier becomes the
+     real capacity layer, at which point Gemini is better used as the
+     independent-quota fallback it was chosen to be. */
+  {
+    id: "gemini-flash",
+    provider: "gemini",
+    model: "gemini-3.6-flash",
+    tier: "anchor",
+    costPerMTokIn: 0,
+    costPerMTokOut: 0,
+  },
+
   /* ── free ───────────────────────────────────────────────────────────
      Chosen for plain instruction-following. Deliberately NOT the largest
      free models on offer: the reasoning variants pad every answer with
@@ -84,18 +107,21 @@ export const MODELS: ModelSpec[] = [
     costPerMTokOut: 0.08,
   },
 
-  /* ── anchor ─────────────────────────────────────────────────────────
-     Already wired, already trusted, and on its own quota — so a total
-     OpenRouter outage still leaves a working chat. Last by design. */
+  /* ── mock, load testing only ────────────────────────────────────────
+     Never selected by candidates() — it is excluded unconditionally below
+     and can only be reached by an explicit force from a request carrying
+     AMA_LOADTEST_SECRET. See lib/loadtest.ts. */
   {
-    id: "gemini-flash",
-    provider: "gemini",
-    model: "gemini-3.6-flash",
-    tier: "anchor",
+    id: "mock",
+    provider: "mock",
+    model: "mock",
+    tier: "mock",
     costPerMTokIn: 0,
     costPerMTokOut: 0,
   },
 ];
+
+export const MOCK = MODELS.find((m) => m.id === "mock")!;
 
 export const byId = (id: string | null | undefined): ModelSpec | null =>
   MODELS.find((m) => m.id === id) ?? null;
@@ -173,6 +199,9 @@ export function candidates(opts: PickOptions = {}): ModelSpec[] {
   const { preferred, breakers = {}, noPaid = false, exclude } = opts;
 
   const usable = MODELS.filter((m) => {
+    /* Never reachable through normal selection, at any point, for any
+       visitor — only by explicit force from a load-test request. */
+    if (m.tier === "mock") return false;
     if (exclude?.has(m.id)) return false;
     if (breakers[m.id]) return false;
     if (noPaid && m.tier === "cheap") return false;

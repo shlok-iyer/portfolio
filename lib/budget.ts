@@ -57,9 +57,14 @@ export const hourlyLimit = redis
     })
   : null;
 
-/* Global admission. Sized deliberately UNDER OpenRouter's paid ceiling, to
-   leave headroom for summariser calls and whatever the free pool is
-   consuming.
+/* Global admission — the ceiling on real model calls across the whole site.
+   Sized to the UNFUNDED free tier, which is what this deploy actually has:
+   Gemini allows ~20 requests/minute and OpenRouter's free pool allows 20/min
+   (and only 50/day account-wide). 15/min sits under the lower of those with
+   headroom for the summariser, which also spends provider quota.
+
+   RAISE THIS TO ~45 once $10 of OpenRouter credit is added — at that point
+   the cheap paid models carry the load and their ceiling is far higher.
 
    tokenBucket, not slidingWindow: we want a small burst absorbed instantly
    and then a smooth drip. A sliding window lets all 100 concurrent visitors
@@ -70,7 +75,7 @@ export const hourlyLimit = redis
 export const admissionLimit = redis
   ? new Ratelimit({
       redis,
-      limiter: Ratelimit.tokenBucket(45, "1 m", 15),
+      limiter: Ratelimit.tokenBucket(15, "1 m", 8),
       prefix: "ama:adm",
       ephemeralCache: new Map(),
       timeout: 1500,

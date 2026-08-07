@@ -13,6 +13,7 @@ import { assemble, needsSummary, regenerateSummary } from "@/lib/context";
 import { matchFaq } from "@/lib/faq";
 import { bad, describe, estTokens } from "@/lib/http";
 import { applyLedger, decideDepth, tagMessage } from "@/lib/ledger";
+import { isLoadTest } from "@/lib/loadtest";
 import { estimateMilliCents } from "@/lib/models";
 import { redis } from "@/lib/redis";
 import {
@@ -97,6 +98,12 @@ export async function POST(req: Request) {
   const tags = tagMessage(norm);
   const { depth, repeats } = decideDepth(norm, tags, state.ledger);
 
+  /* Load-test traffic runs the whole pipeline — session, ledger, context,
+     streaming, budgets — against a fake model, so 100 concurrent users can be
+     measured without spending a free tier that allows ~20 requests a minute.
+     Always false unless AMA_LOADTEST_SECRET is set AND matched. */
+  const loadTest = isLoadTest(req);
+
   /** Records the exchange and releases the lock. Must finish before close. */
   const commit = (
     answer: string,
@@ -153,8 +160,13 @@ export async function POST(req: Request) {
     );
   }
 
-  // ── gate 6: global admission ────────────────────────────────────────────
-  if (admissionLimit && !(await admissionLimit.limit("global")).success) {
+  /* ── gate 6: global admission ────────────────────────────────────────────
+     Skipped for load tests. This bucket exists to keep real model calls under
+     the provider's rate ceiling; the mock has no ceiling to protect, and
+     leaving it in would mean a 100-user run measured this limiter rather than
+     the application. Test the bucket itself with a small run against a real
+     model instead. */
+  if (!loadTest && admissionLimit && !(await admissionLimit.limit("global")).success) {
     /* Deliberately NOT recorded in the transcript: this is a "come back in a
        moment", not an answer, and a retry shouldn't inherit it as history. */
     await releaseLock(sid);
@@ -186,6 +198,7 @@ export async function POST(req: Request) {
       preferred: state.model,
       breakers: state.breakers,
       noPaid: spend.paidBlocked,
+      mock: loadTest,
     });
   } catch (err) {
     console.error("[ama] request failed", describe(err));

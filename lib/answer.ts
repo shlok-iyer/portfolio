@@ -1,7 +1,8 @@
 import { classify, mergeBreakers, noteSuccess, syncMirror, trip } from "./breaker";
 import { geminiProvider } from "./gemini";
 import { describe } from "./http";
-import { candidates, type ModelSpec } from "./models";
+import { MOCK, candidates, type ModelSpec } from "./models";
+import { mockProvider } from "./mock";
 import { OpenRouterError, openrouterProvider } from "./openrouter";
 import type { Call, Delta, Provider, Usage } from "./provider";
 
@@ -36,6 +37,7 @@ export type OpenResult = {
 };
 
 function providerFor(spec: ModelSpec): Provider {
+  if (spec.provider === "mock") return mockProvider;
   return spec.provider === "gemini" ? geminiProvider : openrouterProvider;
 }
 
@@ -84,6 +86,8 @@ export async function openAnswer(args: {
   preferred: string | null;
   breakers: Record<string, boolean>;
   noPaid: boolean;
+  /** Load-test request — bypass the pool entirely and use the mock model. */
+  mock?: boolean;
 }): Promise<OpenResult | null> {
   const { system, messages, maxTokens, preferred, noPaid } = args;
 
@@ -100,7 +104,14 @@ export async function openAnswer(args: {
   for (let n = 0; n < MAX_ATTEMPTS; n++) {
     if (Date.now() >= deadline) break;
 
-    const [spec] = candidates({ preferred, breakers, noPaid, exclude: tried });
+    /* No failover for the mock — it has no upstream to fail over to, and a
+       load test that silently fell back to a real model would burn the quota
+       the mock exists to protect. */
+    const spec = args.mock
+      ? tried.has(MOCK.id)
+        ? undefined
+        : MOCK
+      : candidates({ preferred, breakers, noPaid, exclude: tried })[0];
     if (!spec) break;
 
     tried.add(spec.id);

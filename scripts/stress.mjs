@@ -28,9 +28,16 @@ function parseCliArgs() {
       rampSeconds: { type: 'string', default: '20' },
       thinkMs: { type: 'string' },
       sameIp: { type: 'boolean', default: false },
+      profile: { type: 'string', default: 'mixed' },
+      loadtestSecret: { type: 'string' },
     },
     strict: true,
   });
+
+  if (!['mixed', 'faq', 'llm'].includes(values.profile)) {
+    console.error("--profile must be one of: mixed, faq, llm");
+    process.exit(1);
+  }
 
   if (!values.url) {
     console.error(
@@ -57,6 +64,8 @@ function parseCliArgs() {
     rampSeconds,
     thinkMs,
     sameIp: Boolean(values.sameIp),
+    profile: values.profile,
+    loadtestSecret: values.loadtestSecret ?? null,
   };
 }
 
@@ -73,6 +82,23 @@ const FAQ_PAIRS = [
   { faq: 'what are your hobbies', followUp: "what do you do when you're not working" },
   { faq: 'are you a bot', followUp: 'how were you actually built' },
   { faq: 'what is your github', followUp: "what's a project on there you're proud of" },
+];
+
+// Canned questions for the `faq` profile, one per DISTINCT ledger topic.
+// This has to be distinct topics, not just distinct questions: the bot serves
+// a canned answer only on the first ask of a topic, so two questions that map
+// to the same topic (e.g. "your email" and "your github" are both `contact`)
+// mean the second one correctly falls through to a model — and the run stops
+// being free. Adding an entry here means checking its tag in content/faq.ts.
+const FAQ_DISTINCT_TOPICS = [
+  'what is your email', // contact
+  'where are you based', // bio
+  'what are your hobbies', // hobbies
+  'are you a bot', // identity
+  'where did you study', // edu
+  'what are you looking for', // looking
+  'what did you do at seedling labs', // exp:seedling-labs
+  'how did you cut token usage', // llm-cost
 ];
 
 // Turns 4+ draw randomly from this general pool.
@@ -188,6 +214,10 @@ async function runVU(vuId, opts) {
   const commonHeaders = {
     'X-Forwarded-For': opts.sameIp ? SAME_IP_ADDR : vuIp(vuId),
   };
+  // Routes model calls to the mock provider so a 100-user run doesn't spend a
+  // free tier that allows ~20 requests/minute. Ignored by the server unless
+  // AMA_LOADTEST_SECRET is set there and matches.
+  if (opts.loadtestSecret) commonHeaders['X-Ama-Loadtest'] = opts.loadtestSecret;
 
   // Cookie jar isolation: each VU tracks its OWN ama_sid, captured from the
   // first POST's Set-Cookie and replayed on every later request. If VUs
@@ -220,10 +250,30 @@ async function runVU(vuId, opts) {
 
   // Build this VU's conversation plan: FAQ hit, matched follow-up, "tell me
   // more", then random general questions for any remaining turns.
+  //   mixed — one canned hit, then model answers. The default.
+  //   faq   — every turn is a distinct canned question, so the run makes ZERO
+  //           model calls. This is the profile for a 100-user test on an
+  //           unfunded free tier: it still exercises sessions, Redis, the
+  //           lock, cookies, limiters and streaming, which is nearly all of
+  //           the server behaviour, without touching a provider quota.
+  //   llm   — skips the canned turn entirely, so every request reaches a
+  //           model. Only for small runs.
   const pair = pickRandom(FAQ_PAIRS);
-  const plan = [pair.faq, pair.followUp, 'tell me more'];
-  for (let t = 4; t <= opts.turns; t++) {
-    plan.push(pickRandom(GENERAL_QUESTIONS));
+  let plan;
+  if (opts.profile === 'faq') {
+    // Rotated by vuId so VUs don't all ask in the same order. Turns beyond
+    // the number of distinct topics would repeat one and stop being canned,
+    // so the profile caps itself.
+    plan = Array.from(
+      { length: Math.min(opts.turns, FAQ_DISTINCT_TOPICS.length) },
+      (_, i) => FAQ_DISTINCT_TOPICS[(vuId + i) % FAQ_DISTINCT_TOPICS.length]
+    );
+  } else if (opts.profile === 'llm') {
+    plan = [pair.followUp, 'tell me more'];
+    for (let t = 3; t <= opts.turns; t++) plan.push(pickRandom(GENERAL_QUESTIONS));
+  } else {
+    plan = [pair.faq, pair.followUp, 'tell me more'];
+    for (let t = 4; t <= opts.turns; t++) plan.push(pickRandom(GENERAL_QUESTIONS));
   }
   const turns = plan.slice(0, Math.max(0, opts.turns));
 
@@ -307,7 +357,14 @@ async function main() {
       (async () => {
         await sleep(startDelay);
         try {
-          return await runVU(i, { baseUrl: args.url, turns: args.turns, thinkMs: args.thinkMs, sameIp: args.sameIp });
+          return await runVU(i, {
+            baseUrl: args.url,
+            turns: args.turns,
+            thinkMs: args.thinkMs,
+            sameIp: args.sameIp,
+            profile: args.profile,
+            loadtestSecret: args.loadtestSecret,
+          });
         } catch (err) {
           // Belt-and-suspenders: a bug in the VU script itself shouldn't take
           // down Promise.all / the rest of the run.
@@ -334,20 +391,21 @@ async function main() {
   }
 
   const results = await Promise.all(vuPromises);
-  report(results, args.users);
+  report(results, args.users, args);
 }
 
 // ---------------------------------------------------------------------------
 // Reporting + assertions
 // ---------------------------------------------------------------------------
 
-function report(results, vuCount) {
+function report(results, vuCount, args) {
   const records = results.flatMap((r) => r.records);
   const chatRecords = records.filter((r) => typeof r.turn === 'number' && r.turn >= 1);
   const coldOkCount = results.filter((r) => r.coldSessionOk).length;
 
   console.log('\n=== Load test report ===');
-  console.log(`Virtual users: ${vuCount}`);
+  console.log(`Virtual users: ${vuCount}   profile: ${args.profile}` +
+    (args.loadtestSecret ? '   model: MOCK (no provider quota spent)' : ''));
   console.log(`Cold session check passed (empty messages[]): ${coldOkCount}/${vuCount}`);
   console.log(`Total /api/chat requests: ${chatRecords.length}`);
 
@@ -376,6 +434,13 @@ function report(results, vuCount) {
 
   console.log(`\nTTFB (ms): p50=${fmt(p50ttfb)} p95=${fmt(p95ttfb)} p99=${fmt(p99ttfb)}`);
   console.log(`Total time (ms): p50=${fmt(p50total)} p95=${fmt(p95total)}`);
+  if (/localhost|127\.0\.0\.1/.test(args.url)) {
+    console.log(
+      '  NOTE: against localhost the load generator and the server share one CPU,\n' +
+        '  so the tail latencies measure this machine, not the application. Run\n' +
+        '  against a deployed preview before believing p95/p99.'
+    );
+  }
 
   const distinctErrors = [];
   for (const r of chatRecords) {
@@ -419,10 +484,25 @@ function report(results, vuCount) {
     successBodies.length > 0 && badBodies.length === 0
   );
 
-  const turn1 = chatRecords.filter((r) => r.turn === 1);
-  const turn1Faq = turn1.filter((r) => r.source === 'faq');
-  const turn1FaqPct = turn1.length ? (turn1Faq.length / turn1.length) * 100 : 0;
-  assert(`>= 90% of turn-1 requests are X-Ama-Source: faq (actual: ${turn1FaqPct.toFixed(1)}%)`, turn1FaqPct >= 90);
+  // The llm profile deliberately has no canned turn, so this would be a
+  // guaranteed failure rather than a signal.
+  if (args.profile !== 'llm') {
+    const turn1 = chatRecords.filter((r) => r.turn === 1);
+    const turn1Faq = turn1.filter((r) => r.source === 'faq');
+    const turn1FaqPct = turn1.length ? (turn1Faq.length / turn1.length) * 100 : 0;
+    assert(`>= 90% of turn-1 requests are X-Ama-Source: faq (actual: ${turn1FaqPct.toFixed(1)}%)`, turn1FaqPct >= 90);
+  }
+
+  if (args.profile === 'faq') {
+    // Every turn should be canned — the whole point of this profile is that a
+    // 100-user run costs zero provider quota. A single 'llm' here means a
+    // question fell through the matcher and the run is not actually free.
+    const nonFaq = chatRecords.filter((r) => r.status === 200 && r.source !== 'faq');
+    assert(
+      `faq profile made zero model calls (non-faq 200s: ${nonFaq.length})`,
+      nonFaq.length === 0
+    );
+  }
 
   // Depth escalation. Two signals, because the obvious one is too easy:
   //
@@ -442,9 +522,13 @@ function report(results, vuCount) {
     if (!byVu.has(r.vu)) byVu.set(r.vu, {});
     const slot = byVu.get(r.vu);
     if (r.status !== 200) continue;
+    // Only real model answers can demonstrate depth escalation. Including
+    // 'busy' or 'handoff' responses would compare two copies of the same fixed
+    // string and report a failure that says nothing about the ledger.
+    const modelAnswer = r.source === 'llm';
     if (r.turn === 1) slot.t1 = r.bodyLen;
-    if (r.turn === 2) slot.t2body = r.body;
-    if (r.turn === 3) {
+    if (r.turn === 2 && modelAnswer) slot.t2body = r.body;
+    if (r.turn === 3 && modelAnswer) {
       slot.t3 = r.bodyLen;
       slot.t3body = r.body;
     }
@@ -467,6 +551,14 @@ function report(results, vuCount) {
     }
   }
 
+  // The faq profile never produces two model answers to compare.
+  if (args.profile === 'faq') {
+    console.log('\n[DEPTH ESCALATION] skipped — faq profile makes no model calls');
+    console.log(`\n=== Overall: ${allPass ? 'PASS' : 'FAIL'} ===`);
+    if (!allPass) process.exit(1);
+    return;
+  }
+
   const lenRate = lenEligible ? (lenPass / lenEligible) * 100 : 0;
   const openRate = openEligible ? (openPass / openEligible) * 100 : 0;
   console.log(
@@ -479,10 +571,20 @@ function report(results, vuCount) {
     `>= 80% of VUs show 1.5x turn-1->turn-3 length growth (actual: ${lenRate.toFixed(1)}%)`,
     lenEligible > 0 && lenRate >= 80
   );
-  assert(
-    `>= 90% of VUs do not repeat the previous opening sentence (actual: ${openRate.toFixed(1)}%)`,
-    openEligible > 0 && openRate >= 90
-  );
+  // Only meaningful against a real model. The mock returns fixed text and has
+  // no idea what it said last turn, so it always repeats its opening — that
+  // says nothing about the ledger. The length check above still works under
+  // the mock, because the mock sizes its answer from maxTokens, which is
+  // driven by the depth decision; that exercises the whole depth path end to
+  // end without needing the model to understand anything.
+  if (args.loadtestSecret) {
+    console.log('  (opening-sentence check skipped — mock model returns fixed text)');
+  } else {
+    assert(
+      `>= 90% of VUs do not repeat the previous opening sentence (actual: ${openRate.toFixed(1)}%)`,
+      openEligible > 0 && openRate >= 90
+    );
+  }
 
   console.log(`\n=== Overall: ${allPass ? 'PASS' : 'FAIL'} ===`);
   if (!allPass) process.exit(1);
