@@ -57,7 +57,11 @@ function secondsUntilUtcMidnight(now = new Date()): number {
   return Math.min(86_400, Math.max(60, Math.ceil((next - now.getTime()) / 1000)));
 }
 
-export type FailureKind = "rate-limit" | "daily-quota" | "transient";
+export type FailureKind =
+  | "rate-limit"
+  | "daily-quota"
+  | "no-credit"
+  | "transient";
 export type Failure = { kind: FailureKind; retryAfterSec?: number };
 
 /**
@@ -83,6 +87,20 @@ export function classify(status: number, body: string): Failure {
   const retryAfterSec = hint
     ? Math.min(3600, Math.max(15, Math.ceil(Number(hint[1]))))
     : undefined;
+
+  /* 402 / "insufficient credits". A balance problem does not fix itself on a
+     timer, so this must not be filed as transient — that would retry a model
+     that cannot answer until someone adds money, three strikes at a time,
+     forever. Backing off for an hour keeps the pool honest without pretending
+     the model is gone for good. AMA_OPENROUTER_FUNDED should normally stop
+     these ever being attempted; this is the safety net for when it is set
+     wrongly. */
+  if (
+    status === 402 ||
+    /insufficient credit|payment required|requires more credits|add credits|negative balance/.test(text)
+  ) {
+    return { kind: "no-credit", retryAfterSec: retryAfterSec ?? 3600 };
+  }
 
   if (/per[- ]day|daily limit|per day|free-models-per-day|requests per day/.test(text)) {
     return { kind: "daily-quota", retryAfterSec };
@@ -120,9 +138,11 @@ export async function trip(
     retryAfterSec ??
     (kind === "daily-quota"
       ? secondsUntilUtcMidnight()
-      : kind === "rate-limit"
-        ? 900
-        : 120);
+      : kind === "no-credit"
+        ? 3600
+        : kind === "rate-limit"
+          ? 900
+          : 120);
 
   // Mirror first — it is what protects the other in-flight requests right now.
   if (kind !== "transient") mirror.set(spec.id, Date.now() + ttl * 1000);

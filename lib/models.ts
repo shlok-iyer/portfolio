@@ -127,17 +127,41 @@ export const byId = (id: string | null | undefined): ModelSpec | null =>
   MODELS.find((m) => m.id === id) ?? null;
 
 /**
+ * Is the OpenRouter account funded?
+ *
+ * DEFAULTS TO FALSE, and that default is load-bearing. An API key alone says
+ * nothing about the balance behind it: a free key can call `:free` models all
+ * day but gets 402 payment-required on every paid one. Treating "key present"
+ * as "can pay" means the paid models sit in the pool as guaranteed failures,
+ * eating a failover attempt on every request, and the summariser picks one and
+ * silently never produces a summary.
+ *
+ * Set AMA_OPENROUTER_FUNDED=1 only after actually buying credit. Bracket
+ * access so it stays a runtime lookup rather than being frozen at build time.
+ */
+export function openrouterFunded(): boolean {
+  const v = process.env["AMA_OPENROUTER_FUNDED"];
+  return v === "1" || v === "true";
+}
+
+/**
  * The summariser's model.
  *
- * Cheapest PAID, never a free one: the 50/day free allowance is scarce and
- * belongs to visitor-facing answers. A background summary that eats a
- * visitor's request is a bad trade at any price.
+ * Preference order, and why:
  *
- * Falls through to the anchor when OpenRouter isn't configured, so memory
- * still works on a Gemini-only deploy.
+ *  1. Cheapest paid, IF funded — a background job should not compete with
+ *     visitor-facing answers for a scarce free allowance.
+ *  2. Otherwise Gemini, which has the largest free daily pool. The summary
+ *     runs once every three exchanges, so the extra call is cheap against its
+ *     per-minute budget, and it is off the response path anyway.
+ *  3. Never a `:free` OpenRouter model. That pool is 50 requests/day
+ *     account-wide and every one spent here is one a visitor doesn't get.
+ *
+ * Returning null is fine — the caller leaves the existing summary alone and
+ * context degrades to the verbatim tail, which still works.
  */
 export function summariserModel(): ModelSpec | null {
-  if (process.env.OPENROUTER_API_KEY) {
+  if (process.env.OPENROUTER_API_KEY && openrouterFunded()) {
     const paid = MODELS.find((m) => m.tier === "cheap");
     if (paid) return paid;
   }
@@ -204,7 +228,12 @@ export function candidates(opts: PickOptions = {}): ModelSpec[] {
     if (m.tier === "mock") return false;
     if (exclude?.has(m.id)) return false;
     if (breakers[m.id]) return false;
-    if (noPaid && m.tier === "cheap") return false;
+    /* Two separate reasons to drop the paid tier: the daily spend cap is
+       nearly used up (noPaid), or there is no credit to spend in the first
+       place. The second is not a degraded state — it is the normal state of
+       an unfunded account, where a paid model is a guaranteed 402 and would
+       waste one of the three failover attempts on every single request. */
+    if (m.tier === "cheap" && (noPaid || !openrouterFunded())) return false;
     if (m.provider === "gemini" && !process.env.GEMINI_API_KEY) return false;
     if (m.provider === "openrouter" && !process.env.OPENROUTER_API_KEY)
       return false;

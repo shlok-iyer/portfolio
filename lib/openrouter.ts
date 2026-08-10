@@ -34,7 +34,12 @@ function headers() {
     /* Attribution. OpenRouter surfaces these on its dashboards and they
        matter for standing on the free tier. */
     "HTTP-Referer": process.env.AMA_SITE_URL || "http://localhost:3000",
-    "X-Title": "Shlok Iyer — Ask me anything",
+    /* ASCII ONLY. Header values are ByteString (latin-1); a single non-Latin-1
+       character makes fetch throw a TypeError before the request is sent, so
+       an em-dash here failed every OpenRouter call 100% of the time while
+       looking like a transient network fault in the logs. Do not "fix" the
+       punctuation. */
+    "X-Title": "Shlok Iyer - Ask me anything",
   };
 }
 
