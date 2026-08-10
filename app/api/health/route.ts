@@ -1,4 +1,4 @@
-import { Redis } from "@upstash/redis";
+import { redis } from "@/lib/redis";
 
 export const dynamic = "force-dynamic";
 
@@ -37,16 +37,20 @@ export async function GET(req: Request) {
   const body: Record<string, unknown> = {
     ok: true,
     commit: process.env.VERCEL_GIT_COMMIT_SHA ?? "local",
-    chatConfigured: Boolean(process.env.GEMINI_API_KEY),
+    chatConfigured: Boolean(
+      process.env.GEMINI_API_KEY || process.env.OPENROUTER_API_KEY,
+    ),
+    rotationConfigured: Boolean(process.env.OPENROUTER_API_KEY),
+    sessionsConfigured: Boolean(process.env.AMA_SESSION_SECRET),
     rateLimiterConfigured: Boolean(process.env.UPSTASH_REDIS_REST_URL),
   };
 
   if (deepAuthorized) {
-    if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) {
+    if (!redis) {
       body.redis = "not configured — both UPSTASH_REDIS_REST_URL and _TOKEN must be set";
     } else {
       try {
-        const pong = await Redis.fromEnv().ping();
+        const pong = await redis.ping();
         body.redis = `ok (${pong})`;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

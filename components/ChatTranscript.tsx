@@ -72,7 +72,8 @@ export default function ChatTranscript({
   autoFocus?: boolean;
   className?: string;
 }) {
-  const { messages, streaming, error, send } = useChatStream();
+  const { messages, hydrating, streaming, error, send, reset } =
+    useChatStream();
   const [draft, setDraft] = useState("");
   const logRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -99,7 +100,11 @@ export default function ChatTranscript({
         ref={logRef}
         className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4"
       >
-        {messages.length === 0 && !error && (
+        {/* Nothing at all while hydrating. Showing the empty-state copy first
+            and then swapping in a restored transcript reads as a glitch — the
+            visitor sees "ask me anything" flash over a conversation they were
+            already having. */}
+        {!hydrating && messages.length === 0 && !error && (
           <p className="u-body">
             Ask me about my work, my projects, or what I&apos;m looking for. I
             answer from what I&apos;ve actually written down — if I
@@ -142,7 +147,20 @@ export default function ChatTranscript({
         )}
       </div>
 
-      {messages.length === 0 && !error && (
+      {messages.length > 0 && (
+        <div className="flex shrink-0 justify-end px-4 pt-2">
+          <button
+            type="button"
+            onClick={() => void reset()}
+            disabled={streaming}
+            className="u-mono inline-flex min-h-[32px] items-center text-annot transition-colors hover:text-ink disabled:opacity-40"
+          >
+            <span className="border-b border-rule pb-px">Start over</span>
+          </button>
+        </div>
+      )}
+
+      {!hydrating && messages.length === 0 && !error && (
         <div className="flex shrink-0 flex-wrap gap-2 px-4 pt-3">
           {SUGGESTIONS.map(({ text, Icon }) => (
             <button

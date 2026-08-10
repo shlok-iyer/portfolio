@@ -49,3 +49,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Implementation plan for the chatbot rebuild. Local working notes — kept
+# out of the repo because it is scratch, not documentation the project needs.
+/PLAN.md
+
+# Cygwin/Git-Bash crash dumps
+bash.exe.stackdump
